@@ -1,82 +1,115 @@
+# =============================================================================
+# Playwright Tests: runs the UI and API suites, merges their Allure results
+# and publishes one Allure report to GitHub Pages.
+#
+#   push / PR → @SMOKE tests only (UI on chromium)
+#   nightly   → every test (UI on chromium, firefox and webkit)
+#   manual    → the browser and grep you choose in the Actions tab
+# =============================================================================
 name: Playwright Tests
 
+# -----------------------------------------------------------------------------
+# Triggers: what starts a run
+# -----------------------------------------------------------------------------
 on:
-  push:
+  push:                         # every push to main
     branches: [main]
-  pull_request:
+  pull_request:                 # every PR that targets main
     branches: [main]
   schedule:
-    - cron: '0 18 * * *'      # nightly at 11:30 PM IST (cron is in UTC)
+    - cron: '07 18 * * *'      # nightly at 11:37 PM IST (cron is in UTC); an odd minute avoids GitHub's busy on-the-hour slot
   workflow_dispatch:          # lets you start a run by hand from the Actions tab
     inputs:
-      project:
+      project:                  # which browser the UI job runs on
         description: 'UI browser project'
         default: 'chromium'
         type: choice
         options: [chromium, firefox, webkit]
-      grep:
+      grep:                     # which tests to run, by tag or title text
         description: 'Tag or text to run, e.g. @SMOKE (empty = everything)'
 
+# -----------------------------------------------------------------------------
+# Default token permissions: read-only. publish-allure asks for more below.
+# -----------------------------------------------------------------------------
 permissions:
   contents: read
 
-# cancel an older run on the same branch when a new one starts
+# -----------------------------------------------------------------------------
+# Concurrency: cancel an older run on the same branch when a new one starts
 # (event name keeps a push from cancelling the nightly run, and vice versa)
+# -----------------------------------------------------------------------------
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# -----------------------------------------------------------------------------
+# Environment variables shared by every job
+# -----------------------------------------------------------------------------
 env:
-  CI: true
-  ENV_NAME: SIT
+  CI: true                      # playwright.config.ts: retries, workers, Allure-only reporter, forbidOnly
+  ENV_NAME: SIT                 # playwright.config.ts loads env-files/.env.SIT
   # push / PR → smoke (UI on chromium) · nightly → everything on all browsers · manual → grep input (empty = everything)
   GREP: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '@SMOKE' || inputs.grep }}
 
 jobs:
+  # ===========================================================================
+  # UI tests: lint, type-check, then run the UI suite in 3 shards per browser
+  # ===========================================================================
   ui-tests:
     runs-on: windows-latest   #ubantu-latest  #macos-latest
+    # a full nightly run on 3 browsers needs longer than a smoke run
     timeout-minutes: ${{ github.event_name == 'schedule' && 45 || 10 }}
     strategy:
       fail-fast: false          # let every shard finish, even if one fails
       matrix:
         # nightly → all 3 browsers · push / PR → chromium · manual → chosen browser
         project: ${{ github.event_name == 'schedule' && fromJSON('["chromium","firefox","webkit"]') || fromJSON(format('["{0}"]', inputs.project || 'chromium')) }}
+        # each browser's tests are split across 3 parallel jobs
         shardIndex: [1, 2, 3]
         shardTotal: [3]
     env:
-      PROJECT: ${{ matrix.project }}
-      BASE_URL: ${{ secrets.BASE_URL }}
-      USER_NAME: ${{ secrets.USER_NAME }}
-      PASSWORD: ${{ secrets.PASSWORD }}
-      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+      PROJECT: ${{ matrix.project }}           # browser for this matrix job
+      BASE_URL: ${{ secrets.BASE_URL }}        # OrangeHRM URL
+      USER_NAME: ${{ secrets.USER_NAME }}      # AES-encrypted login
+      PASSWORD: ${{ secrets.PASSWORD }}        # AES-encrypted password
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}    # key that decrypts USER_NAME / PASSWORD
 
     steps:
+      # Get the code
       - uses: actions/checkout@v4
 
+      # Install Node and cache the npm download folder between runs
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*   #Long term support
           cache: npm
 
+      # Install exact versions from package-lock.json
       - name: Install dependencies
         run: npm ci
-      
+
+      # Fail early on code-style problems
       - name: Lint
         run: npm run lint
 
+      # Fail early on TypeScript errors
       - name: Type check
         run: npx tsc --noEmit
 
+      # Download only the browser this job needs, plus its OS dependencies
       - name: Install Playwright browser
         run: npx playwright install --with-deps "$PROJECT"
 
+      # Build the new-joiners test data file used by the data-driven UI tests
       - name: Generate test data
         run: npm run data:new-joiners
 
+      # Run this job's share of the UI tests; --grep is added only when GREP is set
       - name: Run UI tests
         run: npx playwright test --project="$PROJECT" ${GREP:+--grep "$GREP"}
           --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
 
+      # Keep traces, screenshots and videos of failures for debugging (runs even if tests fail)
       - name: Upload test results (traces, videos)
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -85,6 +118,7 @@ jobs:
           path: test-results/
           retention-days: 14
 
+      # Hand this shard's Allure results to the merge-reports job
       - name: Upload Allure results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -93,36 +127,44 @@ jobs:
           path: allure-results/
           retention-days: 14
 
+  # ===========================================================================
+  # API tests: run the apiTest project in 6 shards (no browser needed)
+  # ===========================================================================
   api-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
-      fail-fast: false
+      fail-fast: false          # let every shard finish, even if one fails
       matrix:
         shardIndex: [1, 2, 3, 4, 5, 6]
         shardTotal: [6]
     env:
-      API_BASE_URL: ${{ secrets.API_BASE_URL }}
-      API_USERNAME: ${{ secrets.API_USERNAME }}
-      API_PASSWORD: ${{ secrets.API_PASSWORD }}
-      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+      API_BASE_URL: ${{ secrets.API_BASE_URL }}    # Restful Booker URL
+      API_USERNAME: ${{ secrets.API_USERNAME }}    # AES-encrypted API user
+      API_PASSWORD: ${{ secrets.API_PASSWORD }}    # AES-encrypted API password
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}        # key that decrypts API_USERNAME / API_PASSWORD
 
     steps:
+      # Get the code
       - uses: actions/checkout@v4
 
+      # Install Node and cache the npm download folder between runs
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*   #Long term support
           cache: npm
 
+      # Install exact versions from package-lock.json
       - name: Install dependencies
         run: npm ci
 
+      # Run this job's share of the API tests; --grep is added only when GREP is set
       - name: Run API tests
         run: >-
           npx playwright test --project=apiTest ${GREP:+--grep "$GREP"}
           --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
 
+      # Hand this shard's Allure results to the merge-reports job (runs even if tests fail)
       - name: Upload Allure results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -131,7 +173,9 @@ jobs:
           path: allure-results/
           retention-days: 14
 
-  # Combines every shard of both suites into one Allure results folder
+  # ===========================================================================
+  # Merge reports: combines every shard of both suites into one Allure results folder
+  # ===========================================================================
   merge-reports:
     if: ${{ !cancelled() }}     # run even when tests fail, that's when the report matters most
     needs: [ui-tests, api-tests]
@@ -147,6 +191,7 @@ jobs:
           path: allure-results
           merge-multiple: true
 
+      # Re-upload as a single artifact for publish-allure (and for download from the run page)
       - name: Upload merged Allure results
         uses: actions/upload-artifact@v4
         with:
@@ -155,7 +200,10 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # Builds the Allure report and publishes it to GitHub Pages (main branch only, never from a PR)
+  # ===========================================================================
+  # Publish: builds the Allure report and publishes it to GitHub Pages
+  # (main branch only, never from a PR)
+  # ===========================================================================
   publish-allure:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     needs: merge-reports
@@ -165,21 +213,25 @@ jobs:
       contents: read
       pages: write              # deploy to Pages
       id-token: write           # verify the deployment came from this workflow
+    # shows the report link on the run page; taken from whichever deploy attempt succeeded
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment-retry.outputs.page_url }}
     concurrency:
       group: pages              # one deployment at a time, never cancel one halfway
       cancel-in-progress: false
 
     steps:
+      # Get the code (package.json holds the allure:generate script)
       - uses: actions/checkout@v4
 
+      # Install Node and cache the npm download folder between runs
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*   #Long term support
           cache: npm
 
+      # Installs the Allure command-line tool from devDependencies
       - name: Install dependencies
         run: npm ci
 
@@ -188,6 +240,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # Get the merged results from the merge-reports job
       - name: Download merged Allure results
         uses: actions/download-artifact@v4
         with:
@@ -203,15 +256,31 @@ jobs:
             curl -fsSL "$PAGES_URL/history/$f" -o "allure-results/history/$f" || rm -f "allure-results/history/$f"
           done
 
+      # Build the HTML report into allure-report/
       - name: Generate Allure report
         run: npm run allure:generate
 
+      # Set up GitHub Pages for this repository
       - uses: actions/configure-pages@v5
 
+      # Package allure-report/ as the "github-pages" artifact that deploy-pages publishes
       - uses: actions/upload-pages-artifact@v3
         with:
           path: allure-report/
 
+      # Publish the report to GitHub Pages
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true        # GitHub sometimes can't find the just-uploaded artifact yet
+        uses: actions/deploy-pages@v4
+
+      # If the first deploy failed, give GitHub a minute to make the artifact available
+      - name: Wait before retrying deploy
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      # Second and last deploy attempt; if this one fails too, the job fails
+      - name: Deploy to GitHub Pages (retry)
+        id: deployment-retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
