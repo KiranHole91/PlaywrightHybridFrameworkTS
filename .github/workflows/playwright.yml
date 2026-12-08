@@ -56,7 +56,15 @@ jobs:
   # UI tests: lint, type-check, then run the UI suite in 3 shards per browser
   # ===========================================================================
   ui-tests:
-    runs-on: ubuntu-latest   #ubuntu-latest  #macos-latest
+    runs-on: ubuntu-latest
+    # Run inside the official Playwright image: Node, all 3 browsers and their OS packages are
+    # already installed, so nothing is downloaded per run.
+    # The tag is pinned (never "latest") so the environment changes only when we change it.
+    # It MUST match @playwright/test in package-lock.json; bump both in the same commit
+    # (the "Check image matches Playwright version" step below fails the job if they differ).
+    container:
+      image: mcr.microsoft.com/playwright:v1.63.0-noble
+      options: --ipc=host       # recommended by Playwright: stops Chromium running out of shared memory
     # a full nightly run on 3 browsers needs longer than a smoke run
     timeout-minutes: ${{ github.event_name == 'schedule' && 45 || 10 }}
     defaults:
@@ -81,24 +89,36 @@ jobs:
       # Get the code
       - uses: actions/checkout@v4
 
-      # Install Node
-      - uses: actions/setup-node@v4
-        id: node
-        with:
-          node-version: lts/*   #Long term support
+      # No setup-node: the container image already ships Node, so the pinned image
+      # alone decides the Node version.
 
-      # Restore node_modules; the key changes with the OS, the Node version or package-lock.json
-      - name: Cache node_modules
-        id: npm-cache
+      # Restore npm's download cache (~/.npm), not node_modules: npm ci deletes
+      # node_modules anyway. The key changes only when package-lock.json changes;
+      # restore-keys reuses the last cache after a lockfile change, so only new packages download.
+      - name: Cache npm downloads
         uses: actions/cache@v4
         with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: npm-${{ runner.os }}-
 
-      # Install exact versions from package-lock.json (skipped when the cache was restored)
+      # Install exact versions from package-lock.json; always runs, and with ~/.npm
+      # restored it installs from the local cache instead of the network
       - name: Install dependencies
-        if: steps.npm-cache.outputs.cache-hit != 'true'
         run: npm ci
+
+      # Fail fast if package-lock.json and the container image disagree on the Playwright
+      # version (the browsers in the image only work with their matching Playwright version).
+      # Keep IMAGE_PW_VERSION equal to the tag in container.image above.
+      - name: Check image matches Playwright version
+        env:
+          IMAGE_PW_VERSION: 1.63.0
+        run: |
+          LOCK_PW_VERSION=$(node -p "require('@playwright/test/package.json').version")
+          if [ "$LOCK_PW_VERSION" != "$IMAGE_PW_VERSION" ]; then
+            echo "::error::package-lock.json has Playwright $LOCK_PW_VERSION but the container image is v$IMAGE_PW_VERSION; update container.image and IMAGE_PW_VERSION"
+            exit 1
+          fi
 
       # Fail early on code-style problems
       - name: Lint
@@ -108,28 +128,8 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit
 
-      # Installed Playwright version, used in the browser cache key
-      - name: Get Playwright version
-        id: pw
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      # Restore this browser from Playwright's default folder on each OS
-      - name: Cache Playwright browser
-        id: pw-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.os == 'Windows' && '~/AppData/Local/ms-playwright' || runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
-          key: pw-${{ runner.os }}-${{ steps.pw.outputs.version }}-${{ matrix.project }}
-
-      # Cache miss: download only the browser this job needs, plus its OS dependencies
-      - name: Install Playwright browser
-        if: steps.pw-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps "$PROJECT"
-
-      # Cache hit: the browser is restored, but Linux still needs its system packages
-      - name: Install Playwright OS dependencies
-        if: steps.pw-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
-        run: npx playwright install-deps "$PROJECT"
+      # No browser install or browser cache: the image already has every browser
+      # and the OS packages they need.
 
       # Build the new-joiners test data file used by the data-driven UI tests
       - name: Generate test data
@@ -137,6 +137,11 @@ jobs:
 
       # Run this job's share of the UI tests; --grep is added only when GREP is set
       - name: Run UI tests
+        env:
+          # Firefox refuses to start as root when HOME (/github/home in a container job)
+          # belongs to another user. Set on this step only, so ~/.npm above still
+          # points at the folder the cache step saves and restores.
+          HOME: /root
         run: npx playwright test --project="$PROJECT" ${GREP:+--grep "$GREP"}
           --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
 
@@ -179,23 +184,16 @@ jobs:
       # Get the code
       - uses: actions/checkout@v4
 
-      # Install Node
+      # Install Node. No container here: API tests need no browser, so pulling the
+      # Playwright image for every shard would cost more time than it saves.
+      # cache: npm restores npm's download cache (~/.npm), keyed on package-lock.json
       - uses: actions/setup-node@v4
-        id: node
         with:
           node-version: lts/*   #Long term support
+          cache: npm
 
-      # Restore node_modules; the key changes with the OS, the Node version or package-lock.json
-      - name: Cache node_modules
-        id: npm-cache
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
-
-      # Install exact versions from package-lock.json (skipped when the cache was restored)
+      # Install exact versions from package-lock.json (from ~/.npm when the cache was restored)
       - name: Install dependencies
-        if: steps.npm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       # Run this job's share of the API tests; --grep is added only when GREP is set
@@ -254,23 +252,14 @@ jobs:
       # Get the code (package.json holds the allure:generate script)
       - uses: actions/checkout@v4
 
-      # Install Node
+      # Install Node; cache: npm restores npm's download cache (~/.npm), keyed on package-lock.json
       - uses: actions/setup-node@v4
-        id: node
         with:
           node-version: lts/*   #Long term support
+          cache: npm
 
-      # Restore node_modules; the key changes with the OS, the Node version or package-lock.json
-      - name: Cache node_modules
-        id: npm-cache
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
-
-      # Installs the Allure command-line tool from devDependencies (skipped when the cache was restored)
+      # Installs the Allure command-line tool from devDependencies (from ~/.npm when the cache was restored)
       - name: Install dependencies
-        if: steps.npm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       - uses: actions/setup-java@v4  # Allure CLI runs on Java
