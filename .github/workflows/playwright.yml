@@ -29,7 +29,7 @@ on:
         description: 'Tag or text to run, e.g. @SMOKE (empty = everything)'
 
 # -----------------------------------------------------------------------------
-# Default token permissions: read-only. publish-allure asks for more below.
+# Default token permissions: read-only. deploy-allure asks for more below.
 # -----------------------------------------------------------------------------
 permissions:
   contents: read
@@ -59,6 +59,9 @@ jobs:
     runs-on: windows-latest   #ubantu-latest  #macos-latest
     # a full nightly run on 3 browsers needs longer than a smoke run
     timeout-minutes: ${{ github.event_name == 'schedule' && 45 || 10 }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false          # let every shard finish, even if one fails
       matrix:
@@ -78,14 +81,23 @@ jobs:
       # Get the code
       - uses: actions/checkout@v4
 
-      # Install Node and cache the npm download folder between runs
+      # Install Node
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: lts/*   #Long term support
-          cache: npm
 
-      # Install exact versions from package-lock.json
+      # Restore node_modules; the key changes with the OS, the Node version or package-lock.json
+      - name: Cache node_modules
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
+
+      # Install exact versions from package-lock.json (skipped when the cache was restored)
       - name: Install dependencies
+        if: steps.npm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       # Fail early on code-style problems
@@ -96,9 +108,28 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit
 
-      # Download only the browser this job needs, plus its OS dependencies
+      # Installed Playwright version, used in the browser cache key
+      - name: Get Playwright version
+        id: pw
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      # Restore this browser from Playwright's default folder on each OS
+      - name: Cache Playwright browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/ms-playwright' || runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
+          key: pw-${{ runner.os }}-${{ steps.pw.outputs.version }}-${{ matrix.project }}
+
+      # Cache miss: download only the browser this job needs, plus its OS dependencies
       - name: Install Playwright browser
+        if: steps.pw-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps "$PROJECT"
+
+      # Cache hit: the browser is restored, but Linux still needs its system packages
+      - name: Install Playwright OS dependencies
+        if: steps.pw-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
+        run: npx playwright install-deps "$PROJECT"
 
       # Build the new-joiners test data file used by the data-driven UI tests
       - name: Generate test data
@@ -148,14 +179,23 @@ jobs:
       # Get the code
       - uses: actions/checkout@v4
 
-      # Install Node and cache the npm download folder between runs
+      # Install Node
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: lts/*   #Long term support
-          cache: npm
 
-      # Install exact versions from package-lock.json
+      # Restore node_modules; the key changes with the OS, the Node version or package-lock.json
+      - name: Cache node_modules
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
+
+      # Install exact versions from package-lock.json (skipped when the cache was restored)
       - name: Install dependencies
+        if: steps.npm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       # Run this job's share of the API tests; --grep is added only when GREP is set
@@ -191,7 +231,7 @@ jobs:
           path: allure-results
           merge-multiple: true
 
-      # Re-upload as a single artifact for publish-allure (and for download from the run page)
+      # Re-upload as a single artifact for build-allure (and for download from the run page)
       - name: Upload merged Allure results
         uses: actions/upload-artifact@v4
         with:
@@ -201,38 +241,36 @@ jobs:
           if-no-files-found: ignore
 
   # ===========================================================================
-  # Publish: builds the Allure report and publishes it to GitHub Pages
+  # Build report: generates the Allure report and uploads it as the Pages artifact
   # (main branch only, never from a PR)
   # ===========================================================================
-  publish-allure:
+  build-allure:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     needs: merge-reports
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
-      pages: write              # deploy to Pages
-      id-token: write           # verify the deployment came from this workflow
-    # shows the report link on the run page; taken from whichever deploy attempt succeeded
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url || steps.deployment-retry.outputs.page_url }}
-    concurrency:
-      group: pages              # one deployment at a time, never cancel one halfway
-      cancel-in-progress: false
 
     steps:
       # Get the code (package.json holds the allure:generate script)
       - uses: actions/checkout@v4
 
-      # Install Node and cache the npm download folder between runs
+      # Install Node
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: lts/*   #Long term support
-          cache: npm
 
-      # Installs the Allure command-line tool from devDependencies
+      # Restore node_modules; the key changes with the OS, the Node version or package-lock.json
+      - name: Cache node_modules
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
+
+      # Installs the Allure command-line tool from devDependencies (skipped when the cache was restored)
       - name: Install dependencies
+        if: steps.npm-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       - uses: actions/setup-java@v4  # Allure CLI runs on Java
@@ -263,24 +301,36 @@ jobs:
       # Set up GitHub Pages for this repository
       - uses: actions/configure-pages@v5
 
-      # Package allure-report/ as the "github-pages" artifact that deploy-pages publishes
+      # Package allure-report/ as the "github-pages" artifact that deploy-allure publishes
       - uses: actions/upload-pages-artifact@v3
         with:
           path: allure-report/
 
+  # ===========================================================================
+  # Deploy: publishes the uploaded report to GitHub Pages.
+  # A separate job so the artifact lookup happens after a job boundary: run in the
+  # same job as the upload, deploy-pages can miss the just-uploaded artifact
+  # (actions/deploy-pages#451). "Re-run failed jobs" then re-runs only this job,
+  # so it never uploads a second "github-pages" artifact.
+  # ===========================================================================
+  deploy-allure:
+    if: ${{ !cancelled() && needs.build-allure.result == 'success' }}
+    needs: build-allure
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write              # deploy to Pages
+      id-token: write           # verify the deployment came from this workflow
+    # shows the report link on the run page
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages              # one deployment at a time, never cancel one halfway
+      cancel-in-progress: false
+
+    steps:
       # Publish the report to GitHub Pages
       - name: Deploy to GitHub Pages
         id: deployment
-        continue-on-error: true        # GitHub sometimes can't find the just-uploaded artifact yet
-        uses: actions/deploy-pages@v4
-
-      # If the first deploy failed, give GitHub a minute to make the artifact available
-      - name: Wait before retrying deploy
-        if: steps.deployment.outcome == 'failure'
-        run: sleep 60
-
-      # Second and last deploy attempt; if this one fails too, the job fails
-      - name: Deploy to GitHub Pages (retry)
-        id: deployment-retry
-        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
