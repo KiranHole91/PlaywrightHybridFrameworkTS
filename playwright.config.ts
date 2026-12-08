@@ -11,7 +11,7 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   workers: process.env.CI ? 3 : undefined,
  //Array of tuples
- // CI shards write Allure results only; the merge-reports job combines them for publish-allure
+ // CI shards write Allure results only; the merge-reports job combines them for build-allure
   reporter: process.env.CI
     ? [   ['allure-playwright', { resultsDir: 'allure-results' }] ]
     : [

@@ -146,7 +146,10 @@ PlaywrightAutomationFramework/
 │   └── encrypt.ts                     npm run encrypt -- "<value>"
 ├── env-files/                         .env.dev, .env.SIT (git-ignored), .env.example
 ├── auth-file/                         Saved login session (git-ignored)
-├── .github/workflows/playwright.yml   CI: ui-tests and api-tests jobs
+├── docs/
+│   ├── QUICK-README.md                Short version of this README
+│   └── CI-Readme.md                   How to explain the CI pipeline, with likely questions
+├── .github/workflows/playwright.yml   CI pipeline: test, merge, build and deploy jobs
 ├── playwright.config.ts               Projects, reporters, timeouts, env loading
 ├── eslint.config.mjs · .prettierrc · tsconfig.json
 └── package.json                       npm scripts per env and browser
@@ -202,28 +205,40 @@ flowchart LR
 
 | Trigger | Tests run |
 |---|---|
-| Push or pull request to `main` | `@smoke` only |
-| Nightly at 11:30 PM IST (`schedule`) | Everything |
+| Push or pull request to `main` | `@smoke` only, UI on `chromium` |
+| Nightly at 11:37 PM IST (`schedule`) | Everything, UI on `chromium`, `firefox` and `webkit` |
 | Manual, from the **Actions** tab (`workflow_dispatch`) | Pick a browser (`chromium` / `firefox` / `webkit`) and an optional tag or text to grep; empty runs everything |
 
-A new run on the same branch cancels the older one (`concurrency`).
+`--grep` ignores case, so `@smoke` (UI specs) and `@SMOKE` (API specs) both match.
+
+A new run on the same branch cancels the older one (`concurrency`). The event name is part of the concurrency group, so a push never cancels the nightly run.
 
 ### Jobs
 
 ```mermaid
 flowchart LR
-  A["ui-tests<br/>3 shards"] --> C["merge-reports"]
-  B["api-tests<br/>5 shards"] --> C
-  C --> D["publish-allure<br/>main only"]
-  D --> E["GitHub Pages"]
+  A["ui-tests<br/>browser × 3 shards"] --> C["merge-reports"]
+  B["api-tests<br/>6 shards"] --> C
+  C --> D["build-allure<br/>main only"]
+  D --> E["deploy-allure"]
+  E --> F["GitHub Pages"]
 ```
 
-| Job | What it does |
-|---|---|
-| `ui-tests` | Lint and type check, install the browser, convert the HR Excel sheet, run the UI project on 3 shards (`chromium` by default) |
-| `api-tests` | Run the `apiTest` project on 5 shards (no browser needed) |
-| `merge-reports` | Combine the Allure results from all shards into one folder. Runs even when tests fail |
-| `publish-allure` | Build the Allure report, keep the trend history from the previous run, and deploy it to GitHub Pages. Runs only on `main`, never for a PR |
+| Job | Runner | What it does |
+|---|---|---|
+| `ui-tests` | Windows (`shell: bash`) | Lint and type check, install the browser, convert the HR Excel sheet, run the UI project on 3 shards per browser |
+| `api-tests` | Ubuntu | Run the `apiTest` project on 6 shards (no browser needed) |
+| `merge-reports` | Ubuntu | Combine the Allure results from all shards into one folder. Runs even when tests fail |
+| `build-allure` | Ubuntu | Build the Allure report, keep the trend history from the previous run, and upload it as the Pages artifact. Runs only on `main`, never for a PR |
+| `deploy-allure` | Ubuntu | Publish the uploaded report to GitHub Pages |
+
+The build and deploy are separate jobs on purpose. Run in the same job as the upload, `deploy-pages` can fail with "No artifacts named github-pages" because the artifact API has not caught up yet ([actions/deploy-pages#451](https://github.com/actions/deploy-pages/issues/451)).
+
+### Speed, limits and permissions
+
+- **Caching:** `node_modules` is cached by OS, Node version and `package-lock.json` hash, so `npm ci` is skipped when nothing changed. Playwright browsers are cached by OS, Playwright version and browser, so the download is skipped too. Both caches refresh automatically after a dependency or Playwright upgrade.
+- **Timeouts:** 10 minutes per job, 45 minutes for the nightly UI run on 3 browsers.
+- **Permissions:** the workflow token is read-only by default (`contents: read`). Only `deploy-allure` gets `pages: write` and `id-token: write`.
 
 ### Sharding and merged reports
 
@@ -235,15 +250,17 @@ flowchart LR
 
 | Artifact | Contents | Kept |
 |---|---|---|
-| `allure-results` | Allure results from every shard of both suites | 14 days |
-| `ui-test-results-shard-N` | Raw traces and videos per UI shard | 14 days |
+| `allure-results` | Allure results from every shard of both suites, merged | 14 days |
+| `ui-allure-results-<browser>-shard-N` · `api-allure-results-shard-N` | Allure results of one shard, before the merge | 14 days |
+| `ui-test-results-<browser>-shard-N` | Raw traces, screenshots and videos per UI shard | 14 days |
 
 ### Allure report on GitHub Pages
 
 The latest Allure report from `main` is published at `https://<owner>.github.io/PlaywrightAutomationFramework/` (owner in lowercase). The link is also shown on the run summary.
 
 - **One-time setup:** **Settings → Pages → Build and deployment → Source → GitHub Actions**.
-- Each deploy replaces the previous report. Earlier runs live on in the trend charts, because `publish-allure` copies `history/*.json` from the live site before it builds.
+- Each deploy replaces the previous report. Earlier runs live on in the trend charts, because `build-allure` copies `history/*.json` from the live site before it builds.
+- If only `deploy-allure` failed, **Re-run failed jobs** is safe: it re-runs the deploy alone and doesn't upload a second `github-pages` artifact.
 - On a free plan, Pages needs a public repo, so the report is public. It can contain screenshots and videos of failed tests. Credentials stay encrypted and never appear in it.
 
 **Secrets:** the `.env` files are git-ignored, so CI reads the same values from GitHub Secrets instead. Add them under **Settings → Secrets and variables → Actions → New repository secret**:
@@ -274,7 +291,7 @@ Use the same encrypted values as in `.env.SIT`, and store the key on its own wit
 - Login runs once per run via `storageState`, so suite time grows with tests, not with logins.
 - The config is CI-aware: retries, workers and reporters switch on `process.env.CI`.
 - `fullyParallel` is on, so tests run in parallel within a file and shards split by test instead of by spec file.
-- CI shards the suites across machines (3 UI, 5 API) and merges them back into one report.
+- CI shards the suites across machines (3 UI per browser, 6 API) and merges them back into one report.
 
 ### Reusable: write once, use everywhere
 
@@ -309,7 +326,7 @@ Use the same encrypted values as in `.env.SIT`, and store the key on its own wit
 | Readable steps | `test.step()` groups actions into named steps that show in the HTML and Allure reports. | data-driven specs |
 | Web-first assertions | `expect(locator).toHaveCount / toContainText / toHaveURL` with auto-retry and no fixed sleeps (lint warns on `waitForTimeout`). | pages and specs |
 | Reporting and debugging | HTML, Allure and JUnit reporters locally; Allure only in CI, merged with `merge-reports`. Trace on first retry; screenshot and video kept only on failure. Allure published to GitHub Pages. | [`playwright.config.ts`](playwright.config.ts), [`playwright.yml`](.github/workflows/playwright.yml) |
-| CI/CD | GitHub Actions with push, PR, nightly and manual triggers; tag-based selection; lint and type check gate; matrix sharding; merged reports. | [`playwright.yml`](.github/workflows/playwright.yml) |
+| CI/CD | GitHub Actions with push, PR, nightly and manual triggers; tag-based selection; lint and type check gate; browser matrix with sharding; cached dependencies and browsers; merged reports; separate build and deploy jobs for GitHub Pages. | [`playwright.yml`](.github/workflows/playwright.yml) |
 | Code quality | Strict TS, `typescript-eslint` with type information, `eslint-plugin-playwright`, and Prettier last to avoid rule conflicts. | [`eslint.config.mjs`](eslint.config.mjs) |
 
 ### Fixture layering in practice
@@ -447,9 +464,12 @@ npm i -D https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
 | Command | What it does |
 |---|---|
 | `npm test` | Convert the HR Excel sheet (via `pretest`), then run every project on the default env (dev) |
+| `npm run test:headed` | Every project on the default env (dev), headed |
 | `npm run test_SIT_ch_hl` | SIT, Chromium, headless |
 | `npm run test_SIT_ch_headed` | SIT, Chromium, headed |
+| `npm run test_SIT_ff_hl` | SIT, Firefox, headless |
 | `npm run test_dev_ff_headed` | dev, Firefox, headed |
+| `npm run test:last-failed` | SIT, re-run only the tests that failed last time |
 | `npm run test_api` | SIT, API tests only |
 | `npm run test:new-joiners` | Convert the HR Excel sheet to JSON, then run the batch on SIT / Chromium |
 | `npm run data:new-joiners` | Convert and validate the Excel sheet only |
@@ -457,6 +477,7 @@ npm i -D https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz
 | `npx playwright test --grep @smoke` | Run by tag (also works for `@HRM-1000`) |
 | `npx playwright test --ui` | Interactive UI mode for writing and debugging |
 | `npm run allure:serve` | Build and open the Allure report from `allure-results` |
+| `npm run allure:generate` · `npm run allure:open` | Build the report into `allure-report/` / open the built report |
 | `npm run lint` · `npm run lint:fix` | ESLint check / auto-fix |
 | `npm run format` · `npm run format:check` | Prettier write / check |
 

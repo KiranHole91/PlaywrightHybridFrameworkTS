@@ -56,7 +56,7 @@ jobs:
   # UI tests: lint, type-check, then run the UI suite in 3 shards per browser
   # ===========================================================================
   ui-tests:
-    runs-on: windows-latest   #ubantu-latest  #macos-latest
+    runs-on: ubuntu-latest   #ubuntu-latest  #macos-latest
     # a full nightly run on 3 browsers needs longer than a smoke run
     timeout-minutes: ${{ github.event_name == 'schedule' && 45 || 10 }}
     defaults:

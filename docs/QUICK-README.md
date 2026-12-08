@@ -100,7 +100,7 @@ A short map of the framework: each feature, the files that implement it, and the
 | Parallel CI runs | same | `strategy.matrix` sharding (`--shard=i/n`): 3 UI shards, 5 API shards; `fail-fast: false` |
 | Efficient runs | same | `concurrency` cancels older runs; `cache: npm`; installs only the chosen browser |
 | Merged shard reports | same | `merge-reports` job: `actions/download-artifact` (`pattern`, `merge-multiple`) combines Allure results from every shard into one folder |
-| Allure on GitHub Pages | same | `publish-allure` job (main only): `npm run allure:generate`, history copied from the live site for trends, `actions/upload-pages-artifact` + `actions/deploy-pages` |
+| Allure on GitHub Pages | same | `build-allure` job (main only): `npm run allure:generate`, history copied from the live site for trends, `actions/upload-pages-artifact`; then `deploy-allure` job: `actions/deploy-pages` |
 
 ---
 
